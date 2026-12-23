@@ -56,7 +56,7 @@ impl<E: TokioExecutorRef> Client<E> {
         Ok(Self {
             config,
             cnx_pool,
-            websocket_handshake_timeout: Duration::from_secs(30),
+            websocket_handshake_timeout: crate::config::DEFAULT_WEBSOCKET_HANDSHAKE_TIMEOUT,
             reverse_tunnel_connection_retry_max_backoff,
             _tls_reloader: Arc::new(tls_reloader),
             executor,

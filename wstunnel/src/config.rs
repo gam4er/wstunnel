@@ -7,6 +7,10 @@ use tokio_rustls::rustls::pki_types::DnsName;
 use url::{Host, Url};
 
 pub const DEFAULT_CLIENT_UPGRADE_PATH_PREFIX: &str = "v1";
+pub const DEFAULT_WEBSOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(feature = "clap")]
+pub use parsers::parse_duration_sec;
 
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "clap", derive(clap::Args))]
@@ -164,17 +168,6 @@ pub struct ClientCreationRequest {
     /// If you need more customization, you can use the http_headers option.
     #[cfg_attr(feature = "clap", arg(long, value_name = "USER[:PASS]", value_parser = parsers::parse_http_credentials, verbatim_doc_comment))]
     pub http_upgrade_credentials: Option<HeaderValue>,
-
-    /// Time allowed for a forward WS/WSS handshake after obtaining a connection from the pool.
-    /// Set to zero to disable. Reverse tunnels have their own timeout.
-    #[cfg_attr(feature = "clap", arg(
-        long,
-        value_name = "DURATION(s|m|h)",
-        default_value = "30s",
-        value_parser = parsers::parse_duration_sec,
-        verbatim_doc_comment
-    ))]
-    pub websocket_handshake_timeout: Duration,
 
     /// Frequency at which the client will send websocket pings to the server.
     /// Set to zero to disable.
