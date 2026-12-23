@@ -1,0 +1,132 @@
+name: Check three PR heads on native macOS
+on:
+  push:
+    branches: ['ci/verify-three-prs-f1158af']
+    paths: ['.github/workflows/check-three-macos.yml']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  RUST_VERSION: '1.100.0'
+
+jobs:
+  native:
+    if: github.repository == 'gam4er/wstunnel'
+    name: Three PR heads / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-26-intel]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Identify host and install the project toolchain
+        id: setup
+        run: |
+          sw_vers
+          uname -m
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
+          rustc +"$RUST_VERSION" -vV
+      - name: Check out PR 1
+        id: source1
+        if: "!cancelled() && steps.setup.outcome == 'success'"
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 7bdd8e1c06e177f19b7d4dc2319247587f9872ad
+          path: pr1
+          persist-credentials: false
+      - name: Verify PR 1 and run both providers
+        if: "!cancelled() && steps.source1.outcome == 'success'"
+        working-directory: pr1
+        run: |
+          echo "PR 1 at $(git rev-parse HEAD)"
+          test "$(git rev-parse HEAD)" = "7bdd8e1c06e177f19b7d4dc2319247587f9872ad"
+          git ls-files --eol -- restrictions.yaml
+          test "$(git hash-object --no-filters restrictions.yaml)" = "$(git rev-parse HEAD:restrictions.yaml)"
+          failed=0
+          for provider in ring aws-lc-rs; do
+            echo "Testing PR 1 on $RUNNER_ARCH with $provider"
+            log="$RUNNER_TEMP/pr1-$provider.log"
+            if ! cargo test --locked --workspace --no-default-features --features "$provider" -- \
+              --test-threads=1 --skip test_proxy_connection 2>&1 | tee "$log"; then
+              failed=1
+              continue
+            fi
+            grep -F 'test restrictions::tests::test_parse_bundled_restrictions_examples ... ok' "$log"
+            grep -F 'checkout_skips_closed_slot_and_uses_standby_once ... ok' "$log"
+            test "$(grep -c 'test_integrations::pool_checkout::.* ok' "$log")" -eq 6
+            echo "PR 1 $provider" >> "$GITHUB_STEP_SUMMARY"
+            grep -F 'test result:' "$log" >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$failed"
+      - name: Check out PR 2
+        id: source2
+        if: "!cancelled() && steps.setup.outcome == 'success'"
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 3fa959cef758c8b65084d3db516fb11deff79802
+          path: pr2
+          persist-credentials: false
+      - name: Verify PR 2 and run both providers
+        if: "!cancelled() && steps.source2.outcome == 'success'"
+        working-directory: pr2
+        run: |
+          echo "PR 2 at $(git rev-parse HEAD)"
+          test "$(git rev-parse HEAD)" = "3fa959cef758c8b65084d3db516fb11deff79802"
+          git ls-files --eol -- restrictions.yaml
+          test "$(git hash-object --no-filters restrictions.yaml)" = "$(git rev-parse HEAD:restrictions.yaml)"
+          failed=0
+          for provider in ring aws-lc-rs; do
+            echo "Testing PR 2 on $RUNNER_ARCH with $provider"
+            log="$RUNNER_TEMP/pr2-$provider.log"
+            if ! cargo test --locked --workspace --no-default-features --features "$provider" -- \
+              --test-threads=1 --skip test_proxy_connection 2>&1 | tee "$log"; then
+              failed=1
+              continue
+            fi
+            grep -F 'test restrictions::tests::test_parse_bundled_restrictions_examples ... ok' "$log"
+            grep -F 'forward_handshake_timeout_cli ... ok' "$log"
+            test "$(grep -c 'test_integrations::test_forward_websocket_handshake.* ok' "$log")" -eq 4
+            echo "PR 2 $provider" >> "$GITHUB_STEP_SUMMARY"
+            grep -F 'test result:' "$log" >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$failed"
+      - name: Check out PR 3
+        id: source3
+        if: "!cancelled() && steps.setup.outcome == 'success'"
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: f1158afd560ed0212f131f4adb2dd08c75d52249
+          path: pr3
+          persist-credentials: false
+      - name: Verify PR 3 and run both providers
+        if: "!cancelled() && steps.source3.outcome == 'success'"
+        working-directory: pr3
+        run: |
+          echo "PR 3 at $(git rev-parse HEAD)"
+          test "$(git rev-parse HEAD)" = "f1158afd560ed0212f131f4adb2dd08c75d52249"
+          git ls-files --eol -- restrictions.yaml
+          test "$(git hash-object --no-filters restrictions.yaml)" = "$(git rev-parse HEAD:restrictions.yaml)"
+          failed=0
+          for provider in ring aws-lc-rs; do
+            echo "Testing PR 3 on $RUNNER_ARCH with $provider"
+            log="$RUNNER_TEMP/pr3-$provider.log"
+            if ! cargo test --locked --workspace --no-default-features --features "$provider" -- \
+              --test-threads=1 --skip test_proxy_connection 2>&1 | tee "$log"; then
+              failed=1
+              continue
+            fi
+            grep -F 'test restrictions::tests::test_parse_bundled_restrictions_examples ... ok' "$log"
+            echo "PR 3 $provider" >> "$GITHUB_STEP_SUMMARY"
+            grep -F 'test result:' "$log" >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$failed"
