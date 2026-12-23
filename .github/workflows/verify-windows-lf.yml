@@ -1,0 +1,121 @@
+name: Verify both PRs on Windows with Git line endings
+on:
+  push:
+    branches: ['ci/verify-pool-and-handshake-7bdd8e1-3fa959c']
+    paths: ['.github/workflows/verify-windows-lf.yml']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  RUST_VERSION: '1.100.0'
+
+jobs:
+  verify:
+    if: github.repository == 'gam4er/wstunnel'
+    name: PR ${{ matrix.change.pr }} / ${{ matrix.os }} / ${{ matrix.provider }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        change:
+          - pr: 1
+            sha: '7bdd8e1c06e177f19b7d4dc2319247587f9872ad'
+          - pr: 2
+            sha: '3fa959cef758c8b65084d3db516fb11deff79802'
+        os: [windows-2022]
+        provider: [aws-lc-rs, ring]
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXPECTED_SHA: ${{ matrix.change.sha }}
+      PR_NUMBER: ${{ matrix.change.pr }}
+      PROVIDER: ${{ matrix.provider }}
+    steps:
+      - name: Preserve the line endings stored in Git on this runner
+        run: git config --global core.autocrlf false
+
+      - name: Check out the exact PR revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ matrix.change.sha }}
+          persist-credentials: false
+
+      - name: Verify source and install pinned Rust toolchain
+        id: setup
+        run: |
+          echo "Testing PR $PR_NUMBER at $(git rev-parse HEAD) on $RUNNER_OS/$RUNNER_ARCH with $PROVIDER"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git ls-files --eol -- restrictions.yaml
+          test "$(git hash-object --no-filters restrictions.yaml)" = "$(git rev-parse HEAD:restrictions.yaml)"
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy --no-self-update
+          rustup override set "$RUST_VERSION"
+          rustc -vV
+          cargo --version
+
+      - name: Run library, CLI and doc tests with regression checks
+        run: |
+          cargo test --locked --workspace --no-default-features --features "$PROVIDER" -- \
+            --test-threads=1 --skip test_proxy_connection 2>&1 | tee tests.log
+          if [[ "$PR_NUMBER" = 1 ]]; then
+            grep -F 'checkout_skips_closed_slot_and_uses_standby_once ... ok' tests.log
+            test "$(grep -c 'test_integrations::pool_checkout::.* ok' tests.log)" -eq 6
+          else
+            grep -F 'forward_handshake_timeout_cli ... ok' tests.log
+            grep -F 'test_forward_websocket_handshake_before_deadline ... ok' tests.log
+            grep -F 'test_forward_websocket_handshake_cancel ... ok' tests.log
+            grep -F 'test_forward_websocket_handshake_timeout::case_1_waiting ... ok' tests.log
+            grep -F 'test_forward_websocket_handshake_timeout::case_2_disconnected ... ok' tests.log
+          fi
+          grep -F 'test result:' tests.log >> "$GITHUB_STEP_SUMMARY"
+
+  baseline:
+    if: github.repository == 'gam4er/wstunnel'
+    name: Base revision / compare CRLF and LF
+    runs-on: windows-2022
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE_SHA: '5824834c0227e7f911206e7614799eb61b8f0ebf'
+      TEST_NAME: restrictions::tests::test_parse_bundled_restrictions_examples
+    steps:
+      - name: Use Windows checkout conversion on this runner
+        run: git config --global core.autocrlf true
+      - name: Check out the unmodified base
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.BASE_SHA }}
+          persist-credentials: false
+      - name: Reproduce the seven-document assertion on the base commit
+        run: |
+          echo "Base $(git rev-parse HEAD)"
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          git ls-files --eol -- restrictions.yaml | tee crlf.eol
+          grep -F 'w/crlf' crlf.eol
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          rustup override set "$RUST_VERSION"
+          code=0
+          cargo test --locked -p wstunnel --lib --no-default-features --features clap,ring -- \
+            --exact "$TEST_NAME" > crlf.log 2>&1 || code=$?
+          tail -n 25 crlf.log
+          test "$code" -eq 101
+          grep -F "$TEST_NAME ... FAILED" crlf.log
+          grep -F 'left: 1' crlf.log
+          grep -F 'right: 7' crlf.log
+      - name: Repeat with only the YAML file restored byte for byte from the same commit
+        run: |
+          git cat-file blob HEAD:restrictions.yaml > restrictions.yaml
+          git ls-files --eol -- restrictions.yaml
+          test "$(git hash-object --no-filters restrictions.yaml)" = "$(git rev-parse HEAD:restrictions.yaml)"
+          cargo test --locked -p wstunnel --lib --no-default-features --features clap,ring -- \
+            --exact "$TEST_NAME" 2>&1 | tee lf.log
+          grep -F "$TEST_NAME ... ok" lf.log
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored' lf.log
