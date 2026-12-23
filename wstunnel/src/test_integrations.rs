@@ -405,7 +405,8 @@ async fn test_reverse_tunnel_timeout_recovers(
 #[tokio::test]
 async fn test_reverse_tunnel_timeout_disabled(dns_resolver: DnsResolver) {
     let server = TcpListener::bind(free_addr().0).await.unwrap();
-    let client = client_ws(server.local_addr().unwrap().port(), dns_resolver.clone()).await;
+    let mut client = client_ws(server.local_addr().unwrap().port(), dns_resolver.clone()).await;
+    client.websocket_handshake_timeout = Duration::from_millis(20);
     let (reverse_addr, reverse_host) = free_addr();
     let connector = TcpUpstreamConnector::new(
         Host::Ipv4(Ipv4Addr::LOCALHOST),
@@ -430,7 +431,7 @@ async fn test_reverse_tunnel_timeout_disabled(dns_resolver: DnsResolver) {
         request.push(pending.read_u8().await.unwrap());
     }
     assert!(request.starts_with(b"GET "));
-    // Zero means unlimited waiting, rather than an immediately expired attempt.
+    // The short forward handshake deadline must not cut a reverse request short.
     assert!(
         tokio::time::timeout(Duration::from_millis(100), pending.read_u8())
             .await
@@ -737,6 +738,83 @@ async fn test_socks5_tunnel_unreachable_target_replies_error(
     let rep = socks5_handshake_connect(&mut client, Ipv4Addr::LOCALHOST, dead_endpoint.port()).await;
     assert_ne!(rep, 0x00, "reply must report failure when the target is unreachable");
     assert_eq!(rep, 0x01, "expected GeneralFailure reply code");
+}
+
+async fn pending_websocket_upgrade(server: &TcpListener) -> TcpStream {
+    let (mut pending, _) = server.accept().await.unwrap();
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        request.push(pending.read_u8().await.unwrap());
+    }
+    assert!(request.starts_with(b"GET "));
+    pending
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(5))]
+#[tokio::test]
+async fn test_forward_websocket_handshake_cancel(dns_resolver: DnsResolver) {
+    let server = TcpListener::bind(free_addr().0).await.unwrap();
+    let mut client = client_ws(server.local_addr().unwrap().port(), dns_resolver).await;
+    client.websocket_handshake_timeout = Duration::ZERO;
+    let task = tokio::spawn(async move {
+        let target = RemoteAddr {
+            protocol: LocalProtocol::Tcp { proxy_protocol: false },
+            host: Host::Ipv4(Ipv4Addr::LOCALHOST),
+            port: 80,
+        };
+        let _ = crate::tunnel::transport::websocket::connect(uuid::Uuid::now_v7(), &client, &target).await;
+    });
+    let mut pending = pending_websocket_upgrade(&server).await;
+    // Zero disables the deadline, but callers must still be able to cancel the handshake.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), pending.read_u8())
+            .await
+            .is_err()
+    );
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(pending.read(&mut [0]).await.unwrap(), 0);
+}
+
+#[rstest]
+#[case::waiting(false)]
+#[case::disconnected(true)]
+#[timeout(Duration::from_secs(5))]
+#[tokio::test]
+#[serial]
+async fn test_forward_websocket_handshake_timeout(dns_resolver: DnsResolver, #[case] disconnect: bool) {
+    let server = TcpListener::bind(free_addr().0).await.unwrap();
+    let mut client = client_ws(server.local_addr().unwrap().port(), dns_resolver).await;
+    assert_eq!(client.websocket_handshake_timeout, Duration::from_secs(30));
+    client.websocket_handshake_timeout = Duration::from_millis(400);
+
+    let local = free_addr().0;
+    let listener = Socks5DownstreamListener::new(local, None, None).await.unwrap();
+    let tunnel = tokio::spawn(client.run_tunnel(listener));
+    defer! { tunnel.abort(); };
+    let mut app = TcpStream::connect(local).await.unwrap();
+    let reply = tokio::spawn(async move { socks5_handshake_connect(&mut app, Ipv4Addr::LOCALHOST, 80).await });
+    let abort_reply = reply.abort_handle();
+    defer! { abort_reply.abort(); };
+
+    // Keep the connection open after reading the Upgrade request, without sending a response.
+    let mut pending = pending_websocket_upgrade(&server).await;
+    if disconnect {
+        reply.abort();
+    }
+
+    // The HTTP driver runs in a separate task. Returning an error to SOCKS is not enough:
+    // dropping the pending handshake must also close its transport.
+    let mut byte = [0];
+    let n = tokio::time::timeout(Duration::from_secs(2), pending.read(&mut byte))
+        .await
+        .expect("stalled WebSocket connection was not released")
+        .unwrap();
+    assert_eq!(n, 0);
+    if !disconnect {
+        assert_eq!(reply.await.unwrap(), 0x01, "expected SOCKS5 GeneralFailure");
+    }
 }
 
 /// Log records captured through the `log` facade (tracing events are bridged to it),
