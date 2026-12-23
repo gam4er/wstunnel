@@ -1,0 +1,88 @@
+name: Verify pool checkout and WebSocket timeout
+on:
+  push:
+    branches: ['ci/verify-pool-and-handshake-7bdd8e1-3fa959c']
+    paths: ['.github/workflows/verify-two-prs.yml']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  RUST_VERSION: '1.100.0'
+
+jobs:
+  verify:
+    if: github.repository == 'gam4er/wstunnel'
+    name: PR ${{ matrix.change.pr }} / ${{ matrix.os }} / ${{ matrix.provider }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        change:
+          - pr: 1
+            sha: '7bdd8e1c06e177f19b7d4dc2319247587f9872ad'
+          - pr: 2
+            sha: '3fa959cef758c8b65084d3db516fb11deff79802'
+        os: [ubuntu-24.04, windows-2022, macos-15]
+        provider: [aws-lc-rs, ring]
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXPECTED_SHA: ${{ matrix.change.sha }}
+      PR_NUMBER: ${{ matrix.change.pr }}
+      PROVIDER: ${{ matrix.provider }}
+    steps:
+      - name: Check out the exact PR revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ matrix.change.sha }}
+          persist-credentials: false
+
+      - name: Verify source and install pinned Rust toolchain
+        id: setup
+        run: |
+          echo "Testing PR $PR_NUMBER at $(git rev-parse HEAD) on $RUNNER_OS/$RUNNER_ARCH with $PROVIDER"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy --no-self-update
+          rustup override set "$RUST_VERSION"
+          rustc -vV
+          cargo --version
+
+      - name: Run library, CLI and doc tests with regression checks
+        run: |
+          cargo test --locked --workspace --no-default-features --features "$PROVIDER" -- \
+            --test-threads=1 --skip test_proxy_connection 2>&1 | tee tests.log
+          if [[ "$PR_NUMBER" = 1 ]]; then
+            grep -F 'checkout_skips_closed_slot_and_uses_standby_once ... ok' tests.log
+            test "$(grep -c 'test_integrations::pool_checkout::.* ok' tests.log)" -eq 6
+          else
+            grep -F 'forward_handshake_timeout_cli ... ok' tests.log
+            grep -F 'test_forward_websocket_handshake_before_deadline ... ok' tests.log
+            grep -F 'test_forward_websocket_handshake_cancel ... ok' tests.log
+            grep -F 'test_forward_websocket_handshake_timeout::case_1_waiting ... ok' tests.log
+            grep -F 'test_forward_websocket_handshake_timeout::case_2_disconnected ... ok' tests.log
+          fi
+          grep -F 'test result:' tests.log >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run test_proxy_connection with real Docker and mitmproxy
+        if: "!cancelled() && runner.os == 'Linux' && steps.setup.outcome == 'success'"
+        timeout-minutes: 12
+        run: |
+          docker version
+          docker pull mitmproxy/mitmproxy:12.2.3
+          cargo test --locked -p wstunnel --lib --no-default-features --features "clap,$PROVIDER" -- \
+            --exact protocols::tcp::server::tests::test_proxy_connection --test-threads=1 2>&1 | tee docker-test.log
+          grep -F 'protocols::tcp::server::tests::test_proxy_connection ... ok' docker-test.log >> "$GITHUB_STEP_SUMMARY"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored' docker-test.log
+
+      - name: Check formatting and lint as in the repository workflow
+        if: "!cancelled() && runner.os == 'Linux' && matrix.provider == 'aws-lc-rs' && steps.setup.outcome == 'success'"
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all --all-features --locked -- -D warnings
