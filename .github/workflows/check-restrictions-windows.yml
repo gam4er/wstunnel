@@ -1,0 +1,70 @@
+name: Exercise the bundled restrictions on LF and CRLF checkouts
+on:
+  push:
+    branches: ['ci/verify-three-prs-f1158af']
+    paths: ['.github/workflows/check-restrictions-windows.yml']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  RUST_VERSION: '1.100.0'
+
+jobs:
+  windows:
+    if: github.repository == 'gam4er/wstunnel'
+    name: PR 3 / Windows / ${{ matrix.eol }} / ${{ matrix.provider }}
+    runs-on: windows-2022
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        eol: [lf, crlf]
+        provider: [aws-lc-rs, ring]
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXPECTED_SHA: f1158afd560ed0212f131f4adb2dd08c75d52249
+      EOL: ${{ matrix.eol }}
+      PROVIDER: ${{ matrix.provider }}
+    steps:
+      - name: Set checkout mode on this runner
+        run: |
+          if [[ "$EOL" = crlf ]]; then
+            git config --global core.autocrlf true
+          else
+            git config --global core.autocrlf false
+          fi
+      - name: Check out the exact PR revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.EXPECTED_SHA }}
+          persist-credentials: false
+      - name: Verify the fixture bytes and commit before compiling
+        run: |
+          echo "PR 3 at $(git rev-parse HEAD) on $RUNNER_OS/$RUNNER_ARCH with $PROVIDER"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git ls-files --eol -- restrictions.yaml | tee "$RUNNER_TEMP/fixture.eol"
+          grep -E "i/lf[[:space:]]+w/$EOL[[:space:]]" "$RUNNER_TEMP/fixture.eol"
+          if [[ "$EOL" = crlf ]]; then
+            expected=bc97f1ae82e107edccea1050e13a80fc3d6a20175327c99e8d3868adb36fb723
+          else
+            expected=10052c3a692cb76c1473551d4f87ba06f61138ef3ddf3875acc6f5813afedcda
+          fi
+          sha256sum restrictions.yaml
+          echo "$expected  restrictions.yaml" | sha256sum --check -
+          git diff --exit-code -- restrictions.yaml
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          rustup override set "$RUST_VERSION"
+          rustc -vV
+      - name: Run the suite and require the YAML test
+        run: |
+          cargo test --locked --workspace --no-default-features --features "$PROVIDER" -- \
+            --test-threads=1 --skip test_proxy_connection 2>&1 | tee tests.log
+          grep -F 'test restrictions::tests::test_parse_bundled_restrictions_examples ... ok' tests.log >> "$GITHUB_STEP_SUMMARY"
+          grep -F 'test result:' tests.log >> "$GITHUB_STEP_SUMMARY"
