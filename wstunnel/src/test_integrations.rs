@@ -238,6 +238,44 @@ mod pool_checkout {
     #[rstest]
     #[timeout(Duration::from_secs(5))]
     #[tokio::test]
+    async fn checkout_skips_closed_slot_and_uses_standby_once(dns_resolver: DnsResolver) {
+        // Use the client's real FIFO pool, with no background preconnects. Seed both
+        // slots in a known order and make the FIN visible without consuming it.
+        let client = Client::new(
+            ws_client_config(free_port(), dns_resolver.clone()),
+            0,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            DefaultTokioExecutor::default(),
+        )
+        .await
+        .unwrap();
+        let (_, stale, mut closed) = pair(dns_resolver.clone()).await;
+        let (_, standby, mut healthy) = pair(dns_resolver).await;
+        closed.shutdown().await.unwrap();
+        assert_eq!(stale.peek(&mut [0]).await.unwrap(), 0);
+        for socket in [stale, standby] {
+            let slot = Some(Either::Left(L4Stream::from_tcp(socket, Bytes::new())));
+            assert!(client.cnx_pool.add(slot).is_ok());
+        }
+        assert_eq!(client.cnx_pool.state().idle_connections, 2);
+
+        let mut slot = client.cnx_pool.get().await.unwrap();
+        let mut stream = slot.take().unwrap().left().unwrap();
+        assert_eq!(client.cnx_pool.state().statistics.connections_closed_invalid, 1);
+        assert_eq!(client.cnx_pool.state().idle_connections, 0);
+        stream.write_all(b"first request").await.unwrap();
+        stream.shutdown().await.unwrap();
+
+        let mut data = Vec::new();
+        assert_eq!(closed.read_to_end(&mut data).await.unwrap(), 0);
+        healthy.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, b"first request");
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(5))]
+    #[tokio::test]
     async fn preserves_early_data(dns_resolver: DnsResolver) {
         let (manager, client, mut server) = pair(dns_resolver).await;
         server.write_all(b"early").await.unwrap();
