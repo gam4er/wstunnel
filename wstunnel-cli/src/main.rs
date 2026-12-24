@@ -156,6 +156,13 @@ fn main() -> anyhow::Result<()> {
 
 #[test]
 fn forward_handshake_timeout_cli() {
+    use clap::{CommandFactory, FromArgMatches};
+
+    // Parse only the test arguments, regardless of NO_COLOR, HTTP_PROXY or other ambient settings.
+    let without_env = |arg: clap::Arg| arg.env(None::<&'static str>);
+    let command = Wstunnel::command()
+        .mut_args(without_env)
+        .mut_subcommand("client", |cmd| cmd.mut_args(without_env));
     let parse = |options: &[&str]| {
         let args = ["wstunnel", "client"]
             .into_iter()
@@ -164,7 +171,7 @@ fn forward_handshake_timeout_cli() {
         let Commands::Client {
             websocket_handshake_timeout,
             ..
-        } = Wstunnel::try_parse_from(args)?.commands
+        } = Wstunnel::from_arg_matches(&command.clone().try_get_matches_from(args)?)?.commands
         else {
             unreachable!()
         };
