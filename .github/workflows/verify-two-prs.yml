@@ -1,0 +1,184 @@
+name: Verify pool readiness and handshake deadline
+on:
+  push:
+    branches: ['ci/verify-timing-594ccbc-61dda42']
+    paths: ['.github/workflows/verify-two-prs.yml']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  RUST_VERSION: '1.100.0'
+
+jobs:
+  verify:
+    if: github.repository == 'gam4er/wstunnel'
+    name: PR ${{ matrix.change.pr }} / ${{ matrix.os }} / ${{ matrix.provider }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        change:
+          - pr: 1
+            sha: '594ccbc6ec63d520ab49e5d0730c66eb72f5705b'
+          - pr: 2
+            sha: '61dda428522b23b3f80a0eca6bcde122f6183f2a'
+        os: [ubuntu-24.04, windows-2022]
+        provider: [aws-lc-rs, ring]
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXPECTED_SHA: ${{ matrix.change.sha }}
+      PR_NUMBER: ${{ matrix.change.pr }}
+      PROVIDER: ${{ matrix.provider }}
+    steps:
+      - name: Preserve the LF bytes committed in the PR
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - name: Check out the exact PR revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ matrix.change.sha }}
+          persist-credentials: false
+
+      - name: Verify source and install pinned Rust toolchain
+        id: setup
+        run: |
+          echo "Testing PR $PR_NUMBER at $(git rev-parse HEAD) on $RUNNER_OS/$RUNNER_ARCH with $PROVIDER"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git ls-files --eol -- restrictions.yaml
+          test "$(git hash-object --no-filters restrictions.yaml)" = "$(git rev-parse HEAD:restrictions.yaml)"
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy --no-self-update
+          rustup override set "$RUST_VERSION"
+          rustc -vV
+          cargo --version
+
+      - name: Run library, CLI and doc tests with regression checks
+        run: |
+          cargo test --locked --workspace --no-default-features --features "$PROVIDER" -- \
+            --test-threads=1 --skip test_proxy_connection 2>&1 | tee tests.log
+          grep -F 'test restrictions::tests::test_parse_bundled_restrictions_examples ... ok' tests.log
+          if [[ "$PR_NUMBER" = 1 ]]; then
+            grep -F 'checkout_skips_closed_slot_and_uses_standby_once ... ok' tests.log
+            test "$(grep -c 'test_integrations::pool_checkout::.* ok' tests.log)" -eq 6
+          else
+            grep -F 'test_forward_websocket_handshake_deadline ... ok' tests.log
+            grep -F 'forward_handshake_timeout_cli ... ok' tests.log
+            grep -F 'test_forward_websocket_handshake_before_deadline ... ok' tests.log
+            grep -F 'test_forward_websocket_handshake_cancel ... ok' tests.log
+            grep -F 'test_forward_websocket_handshake_timeout::case_1_waiting ... ok' tests.log
+            grep -F 'test_forward_websocket_handshake_timeout::case_2_disconnected ... ok' tests.log
+          fi
+          grep -F 'test result:' tests.log >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run test_proxy_connection with real Docker and mitmproxy
+        if: "!cancelled() && runner.os == 'Linux' && steps.setup.outcome == 'success'"
+        timeout-minutes: 12
+        run: |
+          docker version
+          docker pull mitmproxy/mitmproxy:12.2.3
+          cargo test --locked -p wstunnel --lib --no-default-features --features "clap,$PROVIDER" -- \
+            --exact protocols::tcp::server::tests::test_proxy_connection --test-threads=1 2>&1 | tee docker-test.log
+          grep -F 'protocols::tcp::server::tests::test_proxy_connection ... ok' docker-test.log >> "$GITHUB_STEP_SUMMARY"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored' docker-test.log
+
+      - name: Check formatting and lint as in the repository workflow
+        if: "!cancelled() && runner.os == 'Linux' && matrix.provider == 'aws-lc-rs' && steps.setup.outcome == 'success'"
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all --all-features --locked -- -D warnings
+
+
+  native:
+    if: github.repository == 'gam4er/wstunnel'
+    name: Both PR heads / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-26-intel]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Identify host and install the project toolchain
+        id: setup
+        run: |
+          sw_vers
+          uname -m
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
+          rustc +"$RUST_VERSION" -vV
+      - name: Check out PR 1
+        id: source1
+        if: "!cancelled() && steps.setup.outcome == 'success'"
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 594ccbc6ec63d520ab49e5d0730c66eb72f5705b
+          path: pr1
+          persist-credentials: false
+      - name: Verify PR 1 and run both providers
+        if: "!cancelled() && steps.source1.outcome == 'success'"
+        working-directory: pr1
+        run: |
+          echo "PR 1 at $(git rev-parse HEAD)"
+          test "$(git rev-parse HEAD)" = "594ccbc6ec63d520ab49e5d0730c66eb72f5705b"
+          git ls-files --eol -- restrictions.yaml
+          test "$(git hash-object --no-filters restrictions.yaml)" = "$(git rev-parse HEAD:restrictions.yaml)"
+          failed=0
+          for provider in ring aws-lc-rs; do
+            echo "Testing PR 1 on $RUNNER_ARCH with $provider"
+            log="$RUNNER_TEMP/pr1-$provider.log"
+            if ! cargo test --locked --workspace --no-default-features --features "$provider" -- \
+              --test-threads=1 --skip test_proxy_connection 2>&1 | tee "$log"; then
+              failed=1
+              continue
+            fi
+            grep -F 'test restrictions::tests::test_parse_bundled_restrictions_examples ... ok' "$log"
+            grep -F 'checkout_skips_closed_slot_and_uses_standby_once ... ok' "$log"
+            test "$(grep -c 'test_integrations::pool_checkout::.* ok' "$log")" -eq 6
+            echo "PR 1 $provider" >> "$GITHUB_STEP_SUMMARY"
+            grep -F 'test result:' "$log" >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$failed"
+      - name: Check out PR 2
+        id: source2
+        if: "!cancelled() && steps.setup.outcome == 'success'"
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 61dda428522b23b3f80a0eca6bcde122f6183f2a
+          path: pr2
+          persist-credentials: false
+      - name: Verify PR 2 and run both providers
+        if: "!cancelled() && steps.source2.outcome == 'success'"
+        working-directory: pr2
+        run: |
+          echo "PR 2 at $(git rev-parse HEAD)"
+          test "$(git rev-parse HEAD)" = "61dda428522b23b3f80a0eca6bcde122f6183f2a"
+          git ls-files --eol -- restrictions.yaml
+          test "$(git hash-object --no-filters restrictions.yaml)" = "$(git rev-parse HEAD:restrictions.yaml)"
+          failed=0
+          for provider in ring aws-lc-rs; do
+            echo "Testing PR 2 on $RUNNER_ARCH with $provider"
+            log="$RUNNER_TEMP/pr2-$provider.log"
+            if ! cargo test --locked --workspace --no-default-features --features "$provider" -- \
+              --test-threads=1 --skip test_proxy_connection 2>&1 | tee "$log"; then
+              failed=1
+              continue
+            fi
+            grep -F 'test restrictions::tests::test_parse_bundled_restrictions_examples ... ok' "$log"
+            grep -F 'forward_handshake_timeout_cli ... ok' "$log"
+            grep -F 'test_forward_websocket_handshake_deadline ... ok' "$log"
+            test "$(grep -c 'test_integrations::test_forward_websocket_handshake.* ok' "$log")" -eq 5
+            echo "PR 2 $provider" >> "$GITHUB_STEP_SUMMARY"
+            grep -F 'test result:' "$log" >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$failed"
