@@ -1,0 +1,59 @@
+name: PR 582 macOS release build retry on 138908e
+on:
+  push:
+    branches: ['ci/verify-582-138908e']
+    paths: ['.github/workflows/verify-582-release-mac.yml']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  BIN_NAME: 'wstunnel'
+  RUST_VERSION: '1.100.0'
+
+jobs:
+  build:
+    if: github.repository == 'gam4er/wstunnel'
+    name: macOS release / ${{ matrix.target }}
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-apple-darwin, aarch64-apple-darwin]
+    env:
+      TARGET: ${{ matrix.target }}
+      EXPECTED_SHA: '138908e42758ab0746fb175ad34458b97d7510df'
+      JEMALLOC_SYS_WITH_LG_PAGE: ${{ contains(matrix.target, 'aarch64') && '14' || '12' }}
+    steps:
+      - name: Check out the exact PR revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: '138908e42758ab0746fb175ad34458b97d7510df'
+          persist-credentials: false
+
+      - name: Verify the SHA and select the target
+        run: |
+          echo "Building $(git rev-parse HEAD) for $TARGET on $RUNNER_OS/$RUNNER_ARCH"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET" --no-self-update
+          rustup override set "$RUST_VERSION"
+          rustc -vV
+          xcrun --show-sdk-version
+
+      - name: Compile the release binary and inspect the Mach-O architecture
+        shell: bash
+        run: |
+          cargo build --locked --release --features=jemalloc --bin wstunnel --target "$TARGET"
+          bin="target/$TARGET/release/wstunnel"
+          file "$bin"
+          if [[ "$TARGET" == aarch64-* ]]; then
+            lipo -verify_arch arm64 "$bin"
+          else
+            lipo -verify_arch x86_64 "$bin"
+            "$bin" --version
+          fi
