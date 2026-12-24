@@ -1,0 +1,47 @@
+name: Verify PR 1 release builds on an Intel Mac
+on:
+  push:
+    branches: ['ci/verify-timing-594ccbc-61dda42']
+    paths: ['.github/workflows/check-pr1-darwin.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  darwin:
+    if: github.repository == 'gam4er/wstunnel'
+    runs-on: macos-26-intel
+    timeout-minutes: 75
+    env:
+      CARGO_TERM_COLOR: never
+      RUSTUP_TOOLCHAIN: '1.100.1'
+    steps:
+      - name: Check out the tested PR 1 commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 594ccbc6ec63d520ab49e5d0730c66eb72f5705b
+          persist-credentials: false
+      - name: Install Rust and check the host
+        run: |
+          test "$(git rev-parse HEAD)" = "594ccbc6ec63d520ab49e5d0730c66eb72f5705b"
+          test "$(uname -m)" = x86_64
+          sw_vers
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          rustc -vV
+      - name: Build and verify x86_64-apple-darwin
+        run: |
+          cargo build --locked --release --features=jemalloc --bin wstunnel --target x86_64-apple-darwin
+          bin=target/x86_64-apple-darwin/release/wstunnel
+          test -s "$bin"
+          file "$bin"
+          test "$(lipo -archs "$bin")" = x86_64
+          shasum -a 256 "$bin"
+      - name: Build and verify aarch64-apple-darwin
+        run: |
+          cargo build --locked --release --features=jemalloc --bin wstunnel --target aarch64-apple-darwin
+          bin=target/aarch64-apple-darwin/release/wstunnel
+          test -s "$bin"
+          file "$bin"
+          test "$(lipo -archs "$bin")" = arm64
+          shasum -a 256 "$bin"
