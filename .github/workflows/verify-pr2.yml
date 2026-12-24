@@ -1,0 +1,111 @@
+name: Verify forward handshake timeout and CLI isolation
+on:
+  push:
+    branches: ['ci/verify-pr2-871a78b']
+    paths: ['.github/workflows/verify-pr2.yml']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  RUST_VERSION: '1.100.0'
+
+jobs:
+  verify:
+    if: github.repository == 'gam4er/wstunnel'
+    name: PR 2 / ${{ matrix.os }} / ${{ matrix.provider }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-latest, macos-26-intel]
+        provider: [aws-lc-rs, ring]
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXPECTED_SHA: '871a78bbd53d3a3abbf3753de2598de9c80ac7d9'
+      PR_NUMBER: '2'
+      PROVIDER: ${{ matrix.provider }}
+    steps:
+      - name: Preserve the LF bytes committed in the PR
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - name: Check out the exact PR revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: '871a78bbd53d3a3abbf3753de2598de9c80ac7d9'
+          persist-credentials: false
+
+      - name: Verify source and install pinned Rust toolchain
+        id: setup
+        run: |
+          echo "Testing PR $PR_NUMBER at $(git rev-parse HEAD) on $RUNNER_OS/$RUNNER_ARCH with $PROVIDER"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git ls-files --eol -- restrictions.yaml
+          test "$(git hash-object --no-filters restrictions.yaml)" = "$(git rev-parse HEAD:restrictions.yaml)"
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy --no-self-update
+          rustup override set "$RUST_VERSION"
+          rustc -vV
+          cargo --version
+
+      - name: Run library, CLI and doc tests with regression checks
+        run: |
+          cargo test --locked --workspace --no-default-features --features "$PROVIDER" -- \
+            --test-threads=1 --skip test_proxy_connection 2>&1 | tee tests.log
+          grep -F 'test restrictions::tests::test_parse_bundled_restrictions_examples ... ok' tests.log
+          grep -F 'test_forward_websocket_handshake_deadline ... ok' tests.log
+          grep -F 'forward_handshake_timeout_cli ... ok' tests.log
+          grep -F 'test_forward_websocket_handshake_before_deadline ... ok' tests.log
+          grep -F 'test_forward_websocket_handshake_cancel ... ok' tests.log
+          grep -F 'test_forward_websocket_handshake_timeout::case_1_waiting ... ok' tests.log
+          grep -F 'test_forward_websocket_handshake_timeout::case_2_disconnected ... ok' tests.log
+          grep -F 'test result:' tests.log >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Exercise the CLI test under conflicting environment settings
+        run: |
+          cargo test --locked --workspace --no-default-features --features "$PROVIDER" --no-run --message-format=json > artifacts.json
+          py=python3
+          if [[ "$RUNNER_OS" = Windows ]]; then py=python; fi
+          "$py" - <<'PY'
+          import json, os, subprocess
+          with open('artifacts.json', encoding='utf8') as stream:
+              artifacts = [json.loads(line) for line in stream if line.strip()]
+          exe, = [a['executable'] for a in artifacts if a.get('executable') and a['profile']['test'] and a['target']['kind']==['bin'] and a['target']['name']=='wstunnel']
+          for value in (None, '0', '1', 'true', 'false', 'invalid'):
+              env = os.environ.copy()
+              env.pop('NO_COLOR', None)
+              if value is not None:
+                  env['NO_COLOR'] = value
+              if value == 'invalid':
+                  env.update(HTTP_PROXY='invalid', TOKIO_WORKER_THREADS='bad', WSTUNNEL_DNS_PREFER_IPV4='invalid')
+              r = subprocess.run([exe, '--exact', 'forward_handshake_timeout_cli'], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+              if r.returncode or b'1 passed; 0 failed' not in r.stdout:
+                  raise SystemExit('CLI test failed for profile ' + str(value))
+              print('CLI passed for profile', value)
+          PY
+
+      - name: Run test_proxy_connection with real Docker and mitmproxy
+        if: "!cancelled() && runner.os == 'Linux' && steps.setup.outcome == 'success'"
+        timeout-minutes: 12
+        run: |
+          docker version
+          docker pull mitmproxy/mitmproxy:12.2.3
+          cargo test --locked -p wstunnel --lib --no-default-features --features "clap,$PROVIDER" -- \
+            --exact protocols::tcp::server::tests::test_proxy_connection --test-threads=1 2>&1 | tee docker-test.log
+          grep -F 'protocols::tcp::server::tests::test_proxy_connection ... ok' docker-test.log >> "$GITHUB_STEP_SUMMARY"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored' docker-test.log
+
+      - name: Check formatting and lint as in the repository workflow
+        if: "!cancelled() && runner.os == 'Linux' && matrix.provider == 'aws-lc-rs' && steps.setup.outcome == 'success'"
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all --all-features --locked -- -D warnings
+
+
