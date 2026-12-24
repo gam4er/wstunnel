@@ -229,10 +229,16 @@ mod pool_checkout {
         } else {
             server.shutdown().await.unwrap();
         }
-        // Wait for the close to reach this socket without consuming the error.
-        client.readable().await.unwrap();
+        // Readiness can be spurious. Let the validator itself observe EOF or the reset
+        // without consuming the socket error in a separate read.
         let mut slot = Some(Either::Left(L4Stream::from_tcp(client, Bytes::new())));
-        assert!(manager.is_valid(&mut slot).await.is_err());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while manager.is_valid(&mut slot).await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("checkout kept accepting a closed TCP stream");
     }
 
     #[rstest]
@@ -279,7 +285,7 @@ mod pool_checkout {
     async fn preserves_early_data(dns_resolver: DnsResolver) {
         let (manager, client, mut server) = pair(dns_resolver).await;
         server.write_all(b"early").await.unwrap();
-        client.readable().await.unwrap();
+        assert_eq!(client.peek(&mut [0]).await.unwrap(), 1);
         let mut slot = Some(Either::Left(L4Stream::from_tcp(client, Bytes::new())));
         manager.is_valid(&mut slot).await.unwrap();
         manager.is_valid(&mut slot).await.unwrap();
