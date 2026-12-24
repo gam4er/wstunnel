@@ -820,6 +820,40 @@ async fn test_forward_websocket_handshake_before_deadline(
 }
 
 #[rstest]
+#[timeout(Duration::from_secs(5))]
+#[tokio::test]
+async fn test_forward_websocket_handshake_deadline(dns_resolver: DnsResolver) {
+    let server = TcpListener::bind(free_addr().0).await.unwrap();
+    let mut client = client_ws(server.local_addr().unwrap().port(), dns_resolver).await;
+    let (_silent_peer, _) = server.accept().await.unwrap();
+    let target = RemoteAddr {
+        protocol: LocalProtocol::Tcp { proxy_protocol: false },
+        host: Host::Ipv4(Ipv4Addr::LOCALHOST),
+        port: 80,
+    };
+    let deadline = Duration::from_millis(400);
+    client.websocket_handshake_timeout = deadline;
+
+    // Freeze time only once the pooled TCP connection is ready. Tokio advances
+    // directly to the next timer when the handshake is waiting for a response.
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let handshake = crate::tunnel::transport::websocket::connect(uuid::Uuid::now_v7(), &client, &target);
+    let err = tokio::time::timeout(Duration::from_secs(2), handshake)
+        .await
+        .expect("missing handshake deadline")
+        .err()
+        .expect("the peer never replied");
+    let elapsed = started.elapsed();
+    assert_eq!(err.downcast::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::TimedOut);
+    // Tokio rounds timer deadlines up to the next millisecond.
+    assert!(
+        (deadline..=deadline + Duration::from_millis(1)).contains(&elapsed),
+        "unexpected handshake timeout: {elapsed:?}"
+    );
+}
+
+#[rstest]
 #[case::waiting(false)]
 #[case::disconnected(true)]
 #[timeout(Duration::from_secs(5))]
@@ -837,7 +871,6 @@ async fn test_forward_websocket_handshake_timeout(dns_resolver: DnsResolver, #[c
     let tunnel = tokio::spawn(client.run_tunnel(listener));
     defer! { tunnel.abort(); };
     let mut app = TcpStream::connect(local).await.unwrap();
-    let started = tokio::time::Instant::now();
     let mut reply = tokio::spawn(async move { socks5_handshake_connect(&mut app, Ipv4Addr::LOCALHOST, 80).await });
     let abort_reply = reply.abort_handle();
     defer! { abort_reply.abort(); };
@@ -864,7 +897,6 @@ async fn test_forward_websocket_handshake_timeout(dns_resolver: DnsResolver, #[c
         .unwrap();
     assert_eq!(n, 0);
     if !disconnect {
-        assert!(started.elapsed() >= deadline, "handshake expired too early");
         assert_eq!(reply.await.unwrap(), 0x01, "expected SOCKS5 GeneralFailure");
     }
 }
