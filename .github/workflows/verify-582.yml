@@ -1,0 +1,305 @@
+name: Verify PR 582 deadline, CLI parsing and no Upgrade replay
+on:
+  push:
+    branches: ['ci/verify-582-138908e']
+    paths: ['.github/workflows/verify-582.yml']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  BIN_NAME: 'wstunnel'
+  RUST_VERSION: '1.100.0'
+
+jobs:
+  verify:
+    if: github.repository == 'gam4er/wstunnel'
+    name: PR 582 / ${{ matrix.os }} / ${{ matrix.provider }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15, macos-26-intel]
+        provider: [aws-lc-rs, ring]
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXPECTED_SHA: '138908e42758ab0746fb175ad34458b97d7510df'
+      PR_NUMBER: '582'
+      PROVIDER: ${{ matrix.provider }}
+    steps:
+      - name: Preserve the LF bytes committed in the PR
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - name: Check out the exact PR revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: '138908e42758ab0746fb175ad34458b97d7510df'
+          persist-credentials: false
+
+      - name: Verify source and install pinned Rust toolchain
+        id: setup
+        run: |
+          echo "Testing PR $PR_NUMBER at $(git rev-parse HEAD) on $RUNNER_OS/$RUNNER_ARCH with $PROVIDER"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git ls-files --eol -- restrictions.yaml
+          test "$(git hash-object --no-filters restrictions.yaml)" = "$(git rev-parse HEAD:restrictions.yaml)"
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy --no-self-update
+          rustup override set "$RUST_VERSION"
+          rustc -vV
+          cargo --version
+
+      - name: Run library, CLI and doc tests with regression checks
+        run: |
+          cargo test --locked --workspace --no-default-features --features "$PROVIDER" -- \
+            --test-threads=1 --skip test_proxy_connection 2>&1 | tee tests.log
+          grep -F 'test restrictions::tests::test_parse_bundled_restrictions_examples ... ok' tests.log
+          grep -F 'test_forward_websocket_handshake_deadline ... ok' tests.log
+          grep -F 'test_forward_websocket_handshake_deadline_overflow ... ok' tests.log
+          grep -F 'forward_handshake_timeout_cli ... ok' tests.log
+          grep -F 'test_forward_websocket_handshake_before_deadline ... ok' tests.log
+          grep -F 'test_forward_websocket_handshake_cancel ... ok' tests.log
+          grep -F 'test_forward_websocket_handshake_timeout::case_1_waiting ... ok' tests.log
+          grep -F 'test_forward_websocket_handshake_timeout::case_2_disconnected ... ok' tests.log
+          grep -F 'test result:' tests.log >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Exercise the CLI test under conflicting environment settings
+        run: |
+          cargo test --locked --workspace --no-default-features --features "$PROVIDER" --no-run --message-format=json > artifacts.json
+          py=python3
+          if [[ "$RUNNER_OS" = Windows ]]; then py=python; fi
+          "$py" - <<'PY'
+          import json, os, subprocess
+          with open('artifacts.json', encoding='utf8') as stream:
+              artifacts = [json.loads(line) for line in stream if line.strip()]
+          exe, = [a['executable'] for a in artifacts if a.get('executable') and a['profile']['test'] and a['target']['kind']==['bin'] and a['target']['name']=='wstunnel']
+          for value in (None, '0', '1', 'true', 'false', 'invalid'):
+              env = os.environ.copy()
+              env.pop('NO_COLOR', None)
+              if value is not None:
+                  env['NO_COLOR'] = value
+              if value == 'invalid':
+                  env.update(HTTP_PROXY='invalid', TOKIO_WORKER_THREADS='bad', WSTUNNEL_DNS_PREFER_IPV4='invalid')
+              r = subprocess.run([exe, '--exact', 'forward_handshake_timeout_cli'], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+              if r.returncode or b'1 passed; 0 failed' not in r.stdout:
+                  raise SystemExit('CLI test failed for profile ' + str(value))
+              print('CLI passed for profile', value)
+          PY
+
+      - name: Run test_proxy_connection with real Docker and mitmproxy
+        if: "!cancelled() && runner.os == 'Linux' && steps.setup.outcome == 'success'"
+        timeout-minutes: 12
+        run: |
+          docker version
+          docker pull mitmproxy/mitmproxy:12.2.3
+          cargo test --locked -p wstunnel --lib --no-default-features --features "clap,$PROVIDER" -- \
+            --exact protocols::tcp::server::tests::test_proxy_connection --test-threads=1 2>&1 | tee docker-test.log
+          grep -F 'protocols::tcp::server::tests::test_proxy_connection ... ok' docker-test.log >> "$GITHUB_STEP_SUMMARY"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored' docker-test.log
+
+      - name: Check formatting and lint as in the repository workflow
+        if: "!cancelled() && runner.os == 'Linux' && matrix.provider == 'aws-lc-rs' && steps.setup.outcome == 'success'"
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all --all-features --locked -- -D warnings
+
+  check:
+    if: github.repository == 'gam4er/wstunnel'
+    timeout-minutes: 60
+    name: Check - format, lint & tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Git repo
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: '138908e42758ab0746fb175ad34458b97d7510df'
+          persist-credentials: false
+
+      - name: Install rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "${{ env.RUST_VERSION }}"
+          components: rustfmt, clippy
+
+      - name: Install taplo-cli and cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: taplo-cli,cargo-nextest
+
+      - name: Cache cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check TOML formatting
+        run: taplo fmt --check
+
+      - name: Lint
+        run: cargo clippy --all --all-features --locked -- -D warnings
+
+      # Not --all-features: it turns on both `aws-lc-rs` and `ring`, which forward the two
+      # mutually exclusive crypto providers of jsonwebtoken, and the tests then panic at runtime.
+      # Each provider gets its own run instead, as they are compiled in, never side by side.
+      - name: Test with aws-lc-rs
+        run: cargo nextest run --locked
+
+      # What the armv7, armv6, freebsd and windows-x86 builds ship with.
+      - name: Test with ring
+        run: cargo nextest run --locked --no-default-features --features ring
+
+  build:
+    if: github.repository == 'gam4er/wstunnel'
+    timeout-minutes: 60
+    name: Build - ${{ matrix.platform.name }}
+    # By default, runs on Ubuntu, otherwise, override with the desired os
+    runs-on: ${{ matrix.platform.os || 'ubuntu-24.04' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Set platforms you want to build your binaries on
+        platform:
+          # Linux
+          - name: Linux x86_64
+            target: x86_64-unknown-linux-musl
+            build-args: "--release --features=jemalloc"
+
+          - name: Linux x86
+            target: i686-unknown-linux-musl
+            build-args: "--release --features aws-lc-rs-bindgen"
+
+          - name: Linux aarch64
+            target: aarch64-unknown-linux-musl
+            build-args: "--release --features=jemalloc -vv"
+          - name: Linux armv7hf
+            target: armv7-unknown-linux-musleabihf
+            build-args: "--release --no-default-features --features ring"
+
+          - name: Linux armv6
+            target: arm-unknown-linux-musleabihf
+            build-args: "--release --no-default-features --features ring"
+
+          - name: Freebsd x86_64
+            target: x86_64-unknown-freebsd
+            build-args: "--release --no-default-features --features ring --features=jemalloc"
+
+          - name: Freebsd x86
+            target: i686-unknown-freebsd
+            build-args: "--release --no-default-features --features ring"
+
+          - name: Android aarch64
+            target: aarch64-linux-android
+            build-args: "--release --features=jemalloc"
+
+          - name: Android armv7
+            target: armv7-linux-androideabi
+            build-args: "--release --no-default-features --features ring"
+
+          #- name: Linux mips
+          #  target: mips-unknown-linux-musl
+
+          #- name: Linux mips64
+          #  target: mips64-unknown-linux-muslabi64
+
+          # Mac OS
+          - name: MacOS x86_64
+            os: macos-15
+            target: x86_64-apple-darwin
+            build-args: "--release --features=jemalloc"
+
+          - name: MacOS aarch64
+            os: macos-15
+            target: aarch64-apple-darwin
+            build-args: "--release --features=jemalloc"
+
+          # - name: iOS x86_64
+          #   target: x86_64-apple-ios
+
+
+          #- name: iOS aarch64
+          #  target: aarch64-apple-ios
+
+
+          # Windows
+          - name: Windows x86_64
+            os: windows-2022
+            target: x86_64-pc-windows-msvc
+            build-args: "--profile release-with-symbols"
+
+          - name: Windows x86
+            os: windows-2022
+            target: i686-pc-windows-msvc
+            build-args: "--profile release-with-symbols --no-default-features --features ring"
+
+          - name: Windows aarch64
+            os: windows-2022
+            target: aarch64-pc-windows-msvc
+            build-args: "--profile release-with-symbols"
+
+    steps:
+
+      - name: Install package for linux
+        if: contains(matrix.platform.target, 'linux')
+        run: sudo apt install musl-tools
+
+      - name: Install package for Android
+        if: contains(matrix.platform.target, 'android')
+        run: sudo apt install android-libunwind android-libunwind-dev libunwind-dev
+
+      - name: Set up JDK 17
+        if: contains(matrix.platform.target, 'android')
+        uses: actions/setup-java@v3
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Android SDK
+        if: contains(matrix.platform.target, 'android')
+        uses: android-actions/setup-android@v4
+
+      - name: Checkout Git repo
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: '138908e42758ab0746fb175ad34458b97d7510df'
+          persist-credentials: false
+
+      # Linux & Windows
+      - name: Install rust toolchain for Linux
+        uses: actions-rs/toolchain@v1
+        with:
+          # We setup Rust toolchain and the desired target
+          profile: minimal
+          toolchain: "${{ env.RUST_VERSION }}"
+          override: true
+          target: ${{ matrix.platform.target }}
+          components: rustfmt, clippy
+
+      - name: Install package for Android
+        if: contains(matrix.platform.target, 'android')
+        run: cargo install cross --git https://github.com/cross-rs/cross
+
+      - name: Install bindgen-cli
+        if: contains(matrix.platform.build-args, 'aws-lc-rs-bindgen')
+        run: cargo install bindgen-cli
+
+      - name: Show command used for Cargo
+        run: |
+          echo "cargo command is: ${{ env.CARGO }}"
+          echo "target flag is: ${{ env.BUILD_ARGS }}"
+
+      - name: Build ${{ matrix.platform.name }} binary
+        uses: actions-rs/cargo@v1
+        env:
+          JEMALLOC_SYS_WITH_LG_PAGE: ${{ contains(matrix.platform.target, 'aarch64') && '14' || '12' }}
+        # We use cross-rs if not running on x86_64 architecture on Linux
+        with:
+          command: build
+          use-cross: ${{ (!contains(matrix.platform.target, 'x86_64') && !contains(matrix.platform.target, 'windows')) || contains(matrix.platform.target, 'freebsd') }}
+          args: ${{ matrix.platform.build-args }} --bin wstunnel --target ${{ matrix.platform.target }}
