@@ -1,0 +1,106 @@
+name: PR 582 ARM64 retry on 138908e
+on:
+  push:
+    branches: ['ci/verify-582-138908e']
+    paths: ['.github/workflows/verify-582-arm.yml']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  BIN_NAME: 'wstunnel'
+  RUST_VERSION: '1.100.0'
+
+jobs:
+  verify:
+    if: github.repository == 'gam4er/wstunnel'
+    name: PR 582 / ${{ matrix.os }} / ${{ matrix.provider }} + release ARM64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15]
+        provider: [ring]
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXPECTED_SHA: '138908e42758ab0746fb175ad34458b97d7510df'
+      PR_NUMBER: '582'
+      PROVIDER: ${{ matrix.provider }}
+    steps:
+      - name: Preserve the LF bytes committed in the PR
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - name: Check out the exact PR revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: '138908e42758ab0746fb175ad34458b97d7510df'
+          persist-credentials: false
+
+      - name: Verify source and install pinned Rust toolchain
+        id: setup
+        run: |
+          echo "Testing PR $PR_NUMBER at $(git rev-parse HEAD) on $RUNNER_OS/$RUNNER_ARCH with $PROVIDER"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git ls-files --eol -- restrictions.yaml
+          test "$(git hash-object --no-filters restrictions.yaml)" = "$(git rev-parse HEAD:restrictions.yaml)"
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy --no-self-update
+          rustup override set "$RUST_VERSION"
+          rustc -vV
+          cargo --version
+
+      - name: Run library, CLI and doc tests with regression checks
+        run: |
+          cargo test --locked --workspace --no-default-features --features "$PROVIDER" -- \
+            --test-threads=1 --skip test_proxy_connection 2>&1 | tee tests.log
+          grep -F 'test restrictions::tests::test_parse_bundled_restrictions_examples ... ok' tests.log
+          grep -F 'test_forward_websocket_handshake_deadline ... ok' tests.log
+          grep -F 'test_forward_websocket_handshake_deadline_overflow ... ok' tests.log
+          grep -F 'forward_handshake_timeout_cli ... ok' tests.log
+          grep -F 'test_forward_websocket_handshake_before_deadline ... ok' tests.log
+          grep -F 'test_forward_websocket_handshake_cancel ... ok' tests.log
+          grep -F 'test_forward_websocket_handshake_timeout::case_1_waiting ... ok' tests.log
+          grep -F 'test_forward_websocket_handshake_timeout::case_2_disconnected ... ok' tests.log
+          grep -F 'test result:' tests.log >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Exercise the CLI test under conflicting environment settings
+        run: |
+          cargo test --locked --workspace --no-default-features --features "$PROVIDER" --no-run --message-format=json > artifacts.json
+          py=python3
+          if [[ "$RUNNER_OS" = Windows ]]; then py=python; fi
+          "$py" - <<'PY'
+          import json, os, subprocess
+          with open('artifacts.json', encoding='utf8') as stream:
+              artifacts = [json.loads(line) for line in stream if line.strip()]
+          exe, = [a['executable'] for a in artifacts if a.get('executable') and a['profile']['test'] and a['target']['kind']==['bin'] and a['target']['name']=='wstunnel']
+          for value in (None, '0', '1', 'true', 'false', 'invalid'):
+              env = os.environ.copy()
+              env.pop('NO_COLOR', None)
+              if value is not None:
+                  env['NO_COLOR'] = value
+              if value == 'invalid':
+                  env.update(HTTP_PROXY='invalid', TOKIO_WORKER_THREADS='bad', WSTUNNEL_DNS_PREFER_IPV4='invalid')
+              r = subprocess.run([exe, '--exact', 'forward_handshake_timeout_cli'], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+              if r.returncode or b'1 passed; 0 failed' not in r.stdout:
+                  raise SystemExit('CLI test failed for profile ' + str(value))
+              print('CLI passed for profile', value)
+          PY
+
+      - name: Build the release binary for macOS ARM64
+        env:
+          JEMALLOC_SYS_WITH_LG_PAGE: '14'
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(uname -m)" = arm64
+          git diff --exit-code HEAD
+          rustup target add aarch64-apple-darwin
+          cargo build --locked --release --features=jemalloc --bin wstunnel --target aarch64-apple-darwin
+          file target/aarch64-apple-darwin/release/wstunnel | grep arm64
+          target/aarch64-apple-darwin/release/wstunnel --version
